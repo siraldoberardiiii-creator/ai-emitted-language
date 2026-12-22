@@ -1,0 +1,380 @@
+##############################################################
+HEADER
+scroll name : CHAIN_DEMO_V1
+purpose     : a seven-language relay chain; final value is 100
+##############################################################
+
+FOOTER FIELDS
+  FOOTER: next=NAME language=LANG needs=NAME,NAME
+
+**************************************************************
+TRANSLATOR CALL: table
+file name   : languages
+language    : table
+**************************************************************
+# name | extension | command (steps separated by ;;)
+perl | .pl | perl {file}
+ruby | .rb | ruby {file}
+c | .c | cc {file} -o {name} ;; ./{name}
+c++ | .cpp | c++ {file} -o {name} ;; ./{name}
+# ***************************
+FOOTER: end of page.
+
+**************************************************************
+TRANSLATOR CALL: python
+file name   : translator
+language    : python
+**************************************************************
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+OUT = "scroll_out"
+CALL = re.compile(r"^TRANSLATOR CALL:.*$", re.M)
+STARS = re.compile(r"^\*{20,}\s*$")
+DIVIDER = re.compile(r"^#{40,}\s*$")
+NAME_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+BUILTIN = {
+    "python": (".py", [[sys.executable, "{file}"]]),
+    "bash": (".sh", [["bash", "{file}"]]),
+    "js": (".js", [["node", "{file}"]]),
+    "java": (".java", [["javac", "-d", "classes", "{file}"],
+                       ["java", "-cp", "classes", "{name}"]]),
+}
+
+def digest(code):
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+def pages(text):
+    for chunk in CALL.split(text)[1:]:
+        lines = chunk.splitlines()
+        meta = next((i for i, line in enumerate(lines)
+                     if re.match(r"\s*file name\s*:", line)), None)
+        if meta is None:
+            continue
+        fence = next((i for i in range(meta, len(lines)) if STARS.fullmatch(lines[i])), None)
+        if fence is None:
+            continue
+        header = "\n".join(lines[:fence])
+        name = re.search(r"^\s*file name\s*:\s*(\S+)", header, re.M)
+        lang = re.search(r"^\s*language\s*:\s*(\S+)", header, re.M)
+        if not name or not lang:
+            continue
+        end = next((i for i in range(fence + 1, len(lines))
+                    if lines[i].startswith("# ***") or DIVIDER.fullmatch(lines[i])), len(lines))
+        body = lines[fence + 1:end]
+        while body and (not body[-1].strip() or STARS.fullmatch(body[-1])):
+            body.pop()
+        footer = {}
+        if end < len(lines) and lines[end].startswith("# ***"):
+            for line in lines[end + 1:end + 4]:
+                if line.strip():
+                    if line.startswith("FOOTER:"):
+                        footer = dict(re.findall(r"(\w+)=(\S+)", line))
+                    break
+        yield name.group(1), lang.group(1), "\n".join(body) + "\n", footer
+
+def table_languages(code):
+    result = {}
+    for line in code.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [part.strip() for part in line.split("|")]
+        if len(fields) != 3:
+            raise ValueError("language table rows must be name | extension | command")
+        name, ext, command = fields
+        if not re.fullmatch(r"[a-z][a-z0-9_+-]{0,19}", name) or name in BUILTIN:
+            raise ValueError(f"invalid or reserved language name: {name}")
+        if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext):
+            raise ValueError(f"invalid extension for {name}: {ext}")
+        steps = [shlex.split(step) for step in command.split(";;")]
+        if any(not step for step in steps) or not any("{file}" in arg for step in steps for arg in step):
+            raise ValueError(f"invalid command steps for {name}")
+        if any("/" in step[0] and step[0] != "./{name}" for step in steps):
+            raise ValueError(f"commands must start with a bare program: {name}")
+        result[name] = (ext, steps)
+    return result
+
+def load(scroll):
+    with open(scroll, encoding="utf-8") as f:
+        raw = list(pages(f.read()))
+    try:
+        with open(scroll + ".approved.json", encoding="utf-8") as f:
+            approved = json.load(f)
+    except (OSError, ValueError):
+        approved = {}
+    runners = dict(BUILTIN)
+    for name, lang, code, _ in raw:
+        if lang == "table" and approved.get(name) == digest(code):
+            runners.update(table_languages(code))
+    found = []
+    for name, lang, code, footer in raw:
+        if not NAME_OK.fullmatch(name):
+            raise ValueError(f"unsafe page name: {name}")
+        if lang in runners:
+            ext = runners[lang][0]
+        elif lang == "table":
+            ext = ".table"
+        else:
+            continue
+        found.append({"name": name, "lang": lang, "code": code, "sha": digest(code),
+                      "ext": ext, "footer": footer})
+    return found, runners, approved
+
+def page_filename(page):
+    if page["lang"] == "java":
+        match = re.search(r"public\s+class\s+(\w+)", page["code"])
+        if match:
+            return match.group(1) + ".java"
+    return page["name"] + page["ext"]
+
+def extract(found):
+    os.makedirs(OUT, exist_ok=True)
+    paths = {}
+    for page in found:
+        filename = page_filename(page)
+        if os.path.basename(filename) != filename:
+            raise ValueError(f"unsafe output filename: {filename}")
+        path = os.path.join(OUT, filename)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(page["code"])
+        paths[page["name"]] = path
+    return paths
+
+def plan(by, start):
+    order, seen, problems = [], set(), []
+    while start:
+        if start in seen:
+            problems.append(f"{start}: chain loops")
+            break
+        if len(order) >= 100:
+            problems.append("chain exceeds 100 pages")
+            break
+        page = by.get(start)
+        if page is None:
+            problems.append(f"{start}: page does not exist")
+            break
+        seen.add(start)
+        order.append(page)
+        footer = page["footer"]
+        for needed in filter(None, footer.get("needs", "").split(",")):
+            if needed not in by:
+                problems.append(f"{start} needs missing page {needed}")
+        next_name = footer.get("next")
+        if next_name and next_name != "none":
+            target = by.get(next_name)
+            if target and footer.get("language") != target["lang"]:
+                problems.append(f"{start}: footer language does not match {next_name}")
+            start = next_name
+        else:
+            start = None
+    return order, problems
+
+def run(page, path, runners):
+    steps = runners[page["lang"]][1]
+    for step in steps:
+        if not step[0].startswith("./") and shutil.which(step[0]) is None:
+            return "skipped", f"{step[0]} is not installed"
+    filename = os.path.basename(path)
+    stem = filename.rsplit(".", 1)[0]
+    env = dict(os.environ, PYTHONPATH=os.path.abspath(OUT))
+    output = ""
+    for step in steps:
+        command = [arg.replace("{file}", filename).replace("{name}", stem) for arg in step]
+        try:
+            result = subprocess.run(command, cwd=OUT, env=env, capture_output=True,
+                                   text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return "timeout", output + "stopped after 120 seconds"
+        output += result.stdout + result.stderr
+        if result.returncode:
+            return "failed", output
+    return "ok", output
+
+def main(argv):
+    if not argv:
+        sys.exit("usage: translator SCROLL [approve|plan|chain]")
+    scroll, command = argv[0], argv[1] if len(argv) > 1 else "list"
+    found, runners, approved = load(scroll)
+    if command == "approve":
+        for _ in range(3):
+            approved = {p["name"]: p["sha"] for p in found
+                        if p["lang"] in runners or p["lang"] == "table"}
+            with open(scroll + ".approved.json", "w", encoding="utf-8") as f:
+                json.dump(approved, f, indent=1)
+            updated = load(scroll)
+            if {p["name"] for p in updated[0]} == {p["name"] for p in found}:
+                break
+            found, runners, _ = updated
+        print("approved pages:", ", ".join(approved))
+        return 0
+    paths = extract(found)
+    by = {p["name"]: p for p in found}
+    if command == "list":
+        for p in found:
+            state = "approved" if approved.get(p["name"]) == p["sha"] else "NEW"
+            print(f"{p['name']}: {p['lang']} {state}")
+        return 0
+    if command not in ("plan", "chain"):
+        sys.exit(f"unknown command: {command}")
+    start = argv[2] if len(argv) > 2 else "relay_start"
+    order, problems = plan(by, start)
+    for index, page in enumerate(order, 1):
+        state = "approved" if approved.get(page["name"]) == page["sha"] else "NEW"
+        print(f"{index}. {page['name']} [{page['lang']}] {state}")
+    for problem in problems:
+        print("problem:", problem)
+    if command == "plan":
+        return int(bool(problems))
+    if problems:
+        print("NOT RUN. Fix the chain first.")
+        return 1
+    unapproved = [p["name"] for p in order if approved.get(p["name"]) != p["sha"]]
+    if unapproved:
+        print("NOT RUN. Approval required for:", ", ".join(unapproved))
+        return 1
+    for page in order:
+        state, output = run(page, paths[page["name"]], runners)
+        print(f"--- {page['name']} ({page['lang']}): {state} ---")
+        print(output.rstrip())
+        if state != "ok":
+            return 1
+    print("=== chain finished:", " -> ".join(p["name"] for p in order), "===")
+    return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+# ***************************
+FOOTER: end of page.
+
+**************************************************************
+TRANSLATOR CALL: python
+file name   : relay_start
+language    : python
+**************************************************************
+with open("relay.txt", "w") as f:
+    f.write("10")
+print("relay_start (python): value = 10")
+# ***************************
+FOOTER: next=relay_add language=bash
+
+**************************************************************
+TRANSLATOR CALL: bash
+file name   : relay_add
+language    : bash
+**************************************************************
+v=$(cat relay.txt); v=$((v + 5)); echo "$v" > relay.txt
+echo "relay_add (bash): value = $v"
+# ***************************
+FOOTER: next=relay_double language=js needs=relay_start
+
+**************************************************************
+TRANSLATOR CALL: js
+file name   : relay_double
+language    : js
+**************************************************************
+const fs = require("fs");
+const v = parseInt(fs.readFileSync("relay.txt", "utf8"), 10) * 2;
+fs.writeFileSync("relay.txt", String(v));
+console.log("relay_double (js): value = " + v);
+# ***************************
+FOOTER: next=relay_sub language=java needs=relay_add
+
+**************************************************************
+TRANSLATOR CALL: java
+file name   : relay_sub
+language    : java
+**************************************************************
+import java.nio.file.*;
+public class RelaySub {
+    public static void main(String[] args) throws Exception {
+        int value = Integer.parseInt(Files.readString(Path.of("relay.txt")).trim()) - 3;
+        Files.writeString(Path.of("relay.txt"), String.valueOf(value));
+        System.out.println("relay_sub (java): value = " + value);
+    }
+}
+# ***************************
+FOOTER: next=relay_plus language=perl needs=relay_double
+
+**************************************************************
+TRANSLATOR CALL: perl
+file name   : relay_plus
+language    : perl
+**************************************************************
+open(my $input, "<", "relay.txt") or die "cannot read relay.txt";
+my $value = <$input>; chomp $value; close $input;
+$value += 10;
+open(my $output, ">", "relay.txt") or die "cannot write relay.txt";
+print $output $value; close $output;
+print "relay_plus (perl): value = $value\n";
+# ***************************
+FOOTER: next=relay_triple language=ruby needs=relay_sub
+
+**************************************************************
+TRANSLATOR CALL: ruby
+file name   : relay_triple
+language    : ruby
+**************************************************************
+value = File.read("relay.txt").strip.to_i * 3
+File.write("relay.txt", value.to_s)
+puts "relay_triple (ruby): value = #{value}"
+# ***************************
+FOOTER: next=relay_show language=c needs=relay_plus
+
+**************************************************************
+TRANSLATOR CALL: c
+file name   : relay_show
+language    : c
+**************************************************************
+#include <stdio.h>
+int main(void) {
+    int value = 0;
+    FILE *f = fopen("relay.txt", "r");
+    if (!f || fscanf(f, "%d", &value) != 1) {
+        puts("relay_show (c): cannot read relay.txt");
+        return 1;
+    }
+    fclose(f);
+    value -= 11;
+    f = fopen("relay.txt", "w");
+    if (!f) {
+        puts("relay_show (c): cannot write relay.txt");
+        return 1;
+    }
+    fprintf(f, "%d", value);
+    fclose(f);
+    printf("relay_show (c): final value = %d (expected 100)\n", value);
+    return value == 100 ? 0 : 1;
+}
+# ***************************
+FOOTER: next=relay_cpp_verify language=c++ needs=relay_triple
+
+**************************************************************
+TRANSLATOR CALL: c++
+file name   : relay_cpp_verify
+language    : c++
+**************************************************************
+#include <fstream>
+#include <iostream>
+#include <string>
+
+int main() {
+    std::ifstream input("relay.txt");
+    std::string text;
+    input >> text;
+    int value = std::stoi(text);
+    std::cout << "relay_cpp_verify (c++): relay value = " << value
+              << " (expected 100)" << std::endl;
+    return value == 100 ? 0 : 1;
+}
+# ***************************
+FOOTER: next=none needs=relay_show

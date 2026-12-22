@@ -1,0 +1,5 @@
+CHAIN_DEMO.scroll.approved.json
+CHAIN_DEMO.scroll.boot.pin
+scroll_out/
+__pycache__/
+*.py[cod]
